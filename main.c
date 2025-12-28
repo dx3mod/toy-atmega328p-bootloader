@@ -6,18 +6,47 @@
 #include <stdint.h>
 #include <util/setbaud.h>
 
-static void __attribute__((noreturn)) enter_to_main_firmware(void);
+///////////////////////////////////////////////////////////////////////
+/// STK500v1 protocol definition
+///
+/// It's a simple binary protocol for serial interfaces, such as UART.
+/// The main element of the protocol is the command. A command is a
+/// sequence of bytes, starting with a message type byte and ending
+/// with a CRC EOP byte.
+///
+/// On every command, we expect a response. Usually, the response is
+/// STK500_INSYNC and STK500_OK.
+
+enum {
+  STK500_OK = 0x10,
+  STK500_INSYNC = 0x14,
+  STK500_CRC_EOP = 0x20,
+  STK500_GETSYNC = 0x30,
+  STK500_SET_DEVICE = 0x42,
+  STK500_ENTER_PROG_MODE = 0x50,
+  STK500_LEAVE_PROG_MODE = 0x51,
+  STK500_LOAD_ADDRESS = 0x55,
+  STK500_PROG_PAGE = 0x64,
+};
+
+///////////////////////////////////////////////////////////////////////
+/// Function declarations
 
 uint8_t uart_getc();
 void uart_getn(uint8_t n);
 void uart_putchar(uint8_t);
+
+static void __attribute__((noreturn)) enter_to_user_code(void);
+
+///////////////////////////////////////////////////////////////////////
+/// Entry point to bootloader (section start at 0x7800)
 
 int main() {
   ///////////////////////////////////////////////////////////////////////
   /// Application start reason
 
   if (bit_is_clear(MCUSR, EXTRF) || MCUSR == 0)
-    enter_to_main_firmware();
+    enter_to_user_code();
 
   ///////////////////////////////////////////////////////////////////////
   /// UART initialization stage
@@ -68,7 +97,7 @@ void uart_putchar(uint8_t tx_byte) {
 ///////////////////////////////////////////////////////////////////////
 /// Low-level jumping to user application (firmware)
 
-static void __attribute__((noreturn)) enter_to_main_firmware(void) {
+static void __attribute__((noreturn)) enter_to_user_code(void) {
   wdt_disable();
 
   MCUCR = _BV(IVCE);
