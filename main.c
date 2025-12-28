@@ -1,10 +1,21 @@
 #define F_CPU 16000000UL
 #define BAUD 9600
 
+#include <stdbool.h>
+#include <stdint.h>
+
+#include <avr/boot.h>
 #include <avr/io.h>
 #include <avr/wdt.h>
-#include <stdint.h>
+
+#include <util/atomic.h>
 #include <util/setbaud.h>
+
+///////////////////////////////////////////////////////////////////////
+/// Constants
+
+#define FLASH_WORD_SIZE 2
+#define FLASH_EMPTY_WORD 0xFFFFU
 
 ///////////////////////////////////////////////////////////////////////
 /// STK500v1 protocol definition
@@ -18,15 +29,15 @@
 /// STK500_INSYNC and STK500_OK.
 
 enum {
-  STK500_OK = 0x10,
-  STK500_INSYNC = 0x14,
-  STK500_CRC_EOP = 0x20,
-  STK500_GETSYNC = 0x30,
-  STK500_SET_DEVICE = 0x42,
-  STK500_ENTER_PROG_MODE = 0x50,
-  STK500_LEAVE_PROG_MODE = 0x51,
-  STK500_LOAD_ADDRESS = 0x55,
-  STK500_PROG_PAGE = 0x64,
+    STK500_OK = 0x10,
+    STK500_INSYNC = 0x14,
+    STK500_CRC_EOP = 0x20,
+    STK500_GETSYNC = 0x30,
+    STK500_SET_DEVICE = 0x42,
+    STK500_ENTER_PROG_MODE = 0x50,
+    STK500_LEAVE_PROG_MODE = 0x51,
+    STK500_LOAD_ADDRESS = 0x55,
+    STK500_PROG_PAGE = 0x64,
 };
 
 ///////////////////////////////////////////////////////////////////////
@@ -34,81 +45,126 @@ enum {
 
 uint8_t uart_getc();
 void uart_getn(uint8_t n);
-void uart_putchar(uint8_t);
+void uart_putchar(const uint8_t);
 
 static void __attribute__((noreturn)) enter_to_user_code(void);
+
+void write_flush_page(const uint16_t addr, const uint8_t* data, const uint16_t length);
 
 ///////////////////////////////////////////////////////////////////////
 /// Entry point to bootloader (section start at 0x7800)
 
-int main() {
-  ///////////////////////////////////////////////////////////////////////
-  /// Application start reason
+int main()
+{
+    ///////////////////////////////////////////////////////////////////////
+    /// Application start reason
 
-  if (bit_is_clear(MCUSR, EXTRF) || MCUSR == 0)
-    enter_to_user_code();
+    if (bit_is_clear(MCUSR, EXTRF) || MCUSR == 0)
+        enter_to_user_code();
 
-  ///////////////////////////////////////////////////////////////////////
-  /// UART initialization stage
+    ///////////////////////////////////////////////////////////////////////
+    /// UART initialization stage
 
-  UBRR0H = UBRRH_VALUE;
-  UBRR0L = UBRRL_VALUE;
+    UBRR0H = UBRRH_VALUE;
+    UBRR0L = UBRRL_VALUE;
 
 #if USE_2X
-  UCSR0A |= _BV(U2X0);
+    UCSR0A |= _BV(U2X0);
 #else
-  UCSR0A &= ~_BV(U2X0);
+    UCSR0A &= ~_BV(U2X0);
 #endif
 
-  // Enable receiver, transmitter
-  UCSR0B = _BV(RXEN0) | _BV(TXEN0);
-  // Frame format: 8 data bits, 1 stop bit, no parity (8N1)
-  UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);
+    // Enable receiver, transmitter
+    UCSR0B = _BV(RXEN0) | _BV(TXEN0);
+    // Frame format: 8 data bits, 1 stop bit, no parity (8N1)
+    UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);
 
-  while (1) {
-    const uint8_t rx_byte = uart_getc();
+    while (1) {
+        const uint8_t rx_byte = uart_getc();
 
-    uart_putchar(rx_byte);
-  }
+        uart_putchar(rx_byte);
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////
 /// UART functions
 
-uint8_t uart_getc() {
-  while (!(UCSR0A & (1 << RXC0)))
-    ;
+uint8_t uart_getc()
+{
+    while (!(UCSR0A & (1 << RXC0)))
+        ;
 
-  return UDR0;
+    return UDR0;
 }
 
-void uart_getn(uint8_t n) {
-  do
-    uart_getc();
-  while (--n);
+void uart_getn(uint8_t n)
+{
+    do
+        uart_getc();
+    while (--n);
 }
 
-void uart_putchar(uint8_t tx_byte) {
-  while (!(UCSR0A & _BV(UDRE0)))
-    ;
-  UDR0 = tx_byte;
+void uart_putchar(const uint8_t tx_byte)
+{
+    while (!(UCSR0A & _BV(UDRE0)))
+        ;
+    UDR0 = tx_byte;
+}
+
+///////////////////////////////////////////////////////////////////////
+/// Write user code to FLASH memory by pages
+
+inline bool is_valid_page_alignment(const uint16_t addr)
+{
+    return (addr % SPM_PAGESIZE) == 0;
+}
+
+void write_flush_page(const uint16_t addr, const uint8_t* data, const uint16_t length)
+{
+    if (!is_valid_page_alignment(addr))
+        return;
+
+    ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
+    {
+        eeprom_busy_wait();
+
+        for (uint16_t offset = 0; offset < SPM_PAGESIZE; offset += FLASH_WORD_SIZE) {
+            uint16_t flash_word = FLASH_EMPTY_WORD;
+
+            if (offset < length) {
+                const uint8_t low_byte = data[offset];
+                const uint8_t high_byte
+                    = (offset + 1 < SPM_PAGESIZE) ? data[offset + 1] : 0xFF;
+
+                flash_word = (uint16_t)low_byte | ((uint16_t)high_byte << 8);
+            }
+
+            boot_page_fill_safe(addr + offset, flash_word);
+        }
+
+        boot_page_erase_safe(addr);
+        boot_page_write_safe(addr);
+
+        boot_rww_enable();
+    }
 }
 
 ///////////////////////////////////////////////////////////////////////
 /// Low-level jumping to user application (firmware)
 
-static void __attribute__((noreturn)) enter_to_user_code(void) {
-  wdt_disable();
+static void __attribute__((noreturn)) enter_to_user_code(void)
+{
+    wdt_disable();
 
-  MCUCR = _BV(IVCE);
-  MCUCR = 0;
+    MCUCR = _BV(IVCE);
+    MCUCR = 0;
 
-  UCSR0B = 0;
+    UCSR0B = 0;
 
-  __asm__ __volatile__("clr r1\n\t"
-                       "jmp %0"
-                       :
-                       : "i"(0x0000));
+    __asm__ __volatile__("clr r1\n\t"
+                         "jmp %0"
+        :
+        : "i"(0x0000));
 
-  __builtin_unreachable();
+    __builtin_unreachable();
 }
