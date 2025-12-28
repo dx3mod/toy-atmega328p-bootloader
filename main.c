@@ -1,6 +1,7 @@
 #define F_CPU 16000000UL
 #define BAUD 9600
 
+#include <alloca.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -44,12 +45,15 @@ enum {
 /// Function declarations
 
 uint8_t uart_getc();
-void uart_getn(uint8_t n);
+void uart_ignore_n(uint8_t n);
+void uart_read(uint8_t* dst, uint16_t n);
 void uart_putchar(const uint8_t);
 
 static void __attribute__((noreturn)) enter_to_user_code(void);
 
 void write_flush_page(const uint16_t addr, const uint8_t* data, const uint16_t length);
+
+void verify_crc_eop();
 
 ///////////////////////////////////////////////////////////////////////
 /// Entry point to bootloader (section start at 0x7800)
@@ -79,11 +83,51 @@ int main()
     // Frame format: 8 data bits, 1 stop bit, no parity (8N1)
     UCSR0C = _BV(UCSZ01) | _BV(UCSZ00);
 
+    ///////////////////////////////////////////////////////////////////////
+    /// Incoming commands handling stage
+
+    uint16_t page_load_address;
+    uint8_t* page_buffer = alloca(SPM_PAGESIZE);
+
     while (1) {
         const uint8_t rx_byte = uart_getc();
 
-        uart_putchar(rx_byte);
+        if (rx_byte == STK500_GETSYNC) {
+            verify_crc_eop();
+        } else if (rx_byte == STK500_SET_DEVICE) {
+            uart_ignore_n(20); // ignore
+        } else if (rx_byte == STK500_LOAD_ADDRESS) {
+            page_load_address = uart_getc();
+            page_load_address |= uart_getc() << 8;
+
+            verify_crc_eop();
+        } else if (rx_byte == STK500_PROG_PAGE) {
+            uint16_t incoming_data_length = uart_getc() << 8;
+            incoming_data_length |= uart_getc();
+
+            uart_getc(); // ignore memtype
+
+            uart_read(page_buffer, incoming_data_length);
+
+            verify_crc_eop();
+
+            write_flush_page(page_load_address, page_buffer, incoming_data_length);
+        } else {
+            verify_crc_eop();
+        }
+
+        uart_putchar(STK500_OK);
     }
+}
+
+void verify_crc_eop()
+{
+    if (uart_getc() != STK500_CRC_EOP) {
+        wdt_reset();
+        while (1) { }
+    }
+
+    uart_putchar(STK500_INSYNC);
 }
 
 ///////////////////////////////////////////////////////////////////////
@@ -97,7 +141,7 @@ uint8_t uart_getc()
     return UDR0;
 }
 
-void uart_getn(uint8_t n)
+void uart_ignore_n(uint8_t n)
 {
     do
         uart_getc();
@@ -109,6 +153,12 @@ void uart_putchar(const uint8_t tx_byte)
     while (!(UCSR0A & _BV(UDRE0)))
         ;
     UDR0 = tx_byte;
+}
+
+void uart_read(uint8_t* dst, uint16_t n)
+{
+    for (uint16_t i = 0; i < n; i++)
+        dst[i] = uart_getc();
 }
 
 ///////////////////////////////////////////////////////////////////////
