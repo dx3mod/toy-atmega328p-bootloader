@@ -20,7 +20,7 @@ build:
 	${CC} -mmcu=${MCU} ${FLAGS} main.c \
 		 -o ${BUILD_DIR}/${PROJECT_NAME}.elf
 
-upload:
+flush:
 	${AVRDUDE} -c usbasp -p ${MCU} -U flash:w:_build/${PROJECT_NAME}.elf:e
 
 show_output_info:
