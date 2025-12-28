@@ -14,6 +14,8 @@ AVRDUDE=avrdude
 
 all: build show_output_info
 
+burn: build show_output_info flush
+
 build:
 	mkdir -p ${BUILD_DIR}
 
