@@ -1,0 +1,2 @@
+CompileFlags:
+  Add: [--target=avr, -mmcu=atmega328p, -I/usr/lib/avr/include/]

@@ -1,0 +1,4 @@
+# Artifacts
+_build/
+# Editors
+.vscode/
