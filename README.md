@@ -17,5 +17,5 @@ $ make burn
 For load firmware you can use (for example) [dx3mod/stk500.ml].
 
 [m3y54m/simple-avr-bootloader]: https://github.com/m3y54m/simple-avr-bootloader
-[Optiboot/optiboot]: Optiboot/optiboot
+[Optiboot/optiboot]: https://github.com/Optiboot/optiboot
 [dx3mod/stk500.ml]: https://github.com/dx3mod/stk500.ml
