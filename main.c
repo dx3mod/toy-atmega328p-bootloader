@@ -1,7 +1,3 @@
-#define F_CPU 16000000UL
-#define BAUD 9600
-
-#include <alloca.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -31,10 +27,13 @@
 /// STK500_INSYNC and STK500_OK.
 
 enum {
+    // Messages
     STK500_RESP_OK = 0x10,
     STK500_RESP_INSYNC = 0x14,
+    STK500_RESP_NOSYNC = 0x15,
     STK500_CRC_EOP = 0x20,
     STK500_GET_SYNC = 0x30,
+    // Commands
     STK500_SET_DEVICE = 0x42,
     STK500_ENTER_PROG_MODE = 0x50,
     STK500_LEAVE_PROG_MODE = 0x51,
@@ -58,12 +57,13 @@ void uart_read(uint8_t* dst, uint16_t n);
 void uart_putchar(const uint8_t);
 
 /// Entering to main firmware (user code) from bootloader section.
-[[noreturn]] void enter_to_user_code(void);
+_Noreturn void enter_to_user_code(void);
 
 /// Write to FLASH memory by pages.
 void write_flush_page(const uint16_t addr, const uint8_t* data, const uint16_t length);
 
-/// Verify that the read byte is STK500_CRC_EOP.
+/// Verify that the read byte is STK500_CRC_EOP. Otherwise, fall into an "unsync" endless
+/// loop.
 void verify_crc_eop(void);
 
 ///////////////////////////////////////////////////////////////////////
@@ -83,13 +83,13 @@ int main()
     MCUCR = _BV(IVCE); // Enable interrupt vector change
     MCUCR = _BV(IVSEL); // Move vectors to bootloader section
 
-    wdt_disable();
-
-    cli();
+    wdt_disable(); // Disable watchdog timer
+    cli(); // Disable all interrupts
 
     ///////////////////////////////////////////////////////////////////////
     // UART initialization stage
 
+    // Set baud rate using macros from util/setbaud.h
     UBRR0H = UBRRH_VALUE;
     UBRR0L = UBRRL_VALUE;
 
@@ -108,39 +108,50 @@ int main()
     // Incoming commands handling stage
 
     uint16_t page_load_address;
-    uint8_t* page_buffer = alloca(SPM_PAGESIZE);
+    uint8_t page_buffer[SPM_PAGESIZE];
 
     while (1) {
         const uint8_t rx_byte = uart_getc();
 
         if (rx_byte == STK500_GET_SYNC) {
+            // Cmnd_STK_GET_SYNC, Sync_CRC_EOP
+
             verify_crc_eop();
         } else if (rx_byte == STK500_SET_DEVICE) {
+            // Cmnd_STK_LOAD_ADDRESS, ignore 20, Sync_CRC_EOP
+
             uart_ignore_n(20); // ignore
             verify_crc_eop();
         } else if (rx_byte == STK500_LOAD_ADDRESS) {
+            // Cmnd_STK_LOAD_ADDRESS, addr_low, addr_high, Sync_CRC_EOP
+
             page_load_address = uart_getc();
             page_load_address |= uart_getc() << 8;
             page_load_address *= FLASH_WORD_SIZE;
 
             verify_crc_eop();
         } else if (rx_byte == STK500_PROG_PAGE) {
+            // Cmnd_STK_PROG_PAGE, bytes_high, bytes_low, memtype, data, Sync_CRC_EOP
+
             uint16_t incoming_data_length = uart_getc() << 8;
             incoming_data_length |= uart_getc();
 
-            uart_getc(); // ignore memtype
+            const uint8_t memtype __attribute__((unused)) = uart_getc();
 
             uart_read(page_buffer, incoming_data_length);
-
             verify_crc_eop();
 
             write_flush_page(page_load_address, page_buffer, incoming_data_length);
         } else if (rx_byte == STK500_LEAVE_PROG_MODE) {
+            // Cmnd_STK_LEAVE_PROGMODE, Sync_CRC_EOP
+
             verify_crc_eop();
             uart_putchar(STK500_RESP_OK);
 
             break;
         } else {
+            // Ingore unsupported commands.
+
             verify_crc_eop();
         }
 
@@ -153,7 +164,13 @@ int main()
 void verify_crc_eop(void)
 {
     if (uart_getc() != STK500_CRC_EOP) {
-        while (1) { }
+        // Fall the execution process into an endless loop,
+        // waiting for a reset.
+
+        uart_putchar(STK500_RESP_NOSYNC);
+
+        while (1)
+            ;
     }
 
     uart_putchar(STK500_RESP_INSYNC);
@@ -178,9 +195,10 @@ void uart_ignore_n(uint8_t n)
 
 void uart_putchar(const uint8_t tx_byte)
 {
+    UDR0 = tx_byte;
+
     while (bit_is_clear(UCSR0A, UDRE0))
         ;
-    UDR0 = tx_byte;
 }
 
 void uart_read(uint8_t* dst, uint16_t n)
@@ -203,13 +221,14 @@ void write_flush_page(const uint16_t addr, const uint8_t* data, const uint16_t l
     if (!is_valid_page_alignment(addr))
         return;
 
+    eeprom_busy_wait();
+
     ATOMIC_BLOCK(ATOMIC_RESTORESTATE)
     {
-        eeprom_busy_wait();
-
         for (uint16_t offset = 0; offset < SPM_PAGESIZE; offset += FLASH_WORD_SIZE) {
             uint16_t flash_word = FLASH_EMPTY_WORD;
 
+            // Read one word (two bytes) in little-endian format from the data.
             if (offset < length) {
                 const uint8_t low_byte = data[offset];
                 const uint8_t high_byte
@@ -218,23 +237,28 @@ void write_flush_page(const uint16_t addr, const uint8_t* data, const uint16_t l
                 flash_word = (uint16_t)low_byte | ((uint16_t)high_byte << 8);
             }
 
+            // Fill the temporary page buffer with flash_word data.
             boot_page_fill_safe(addr + offset, flash_word);
         }
 
+        // Write the bootloader temporary page buffer to FLASH page.
         boot_page_erase_safe(addr);
         boot_page_write_safe(addr);
-
-        boot_rww_enable();
     }
 }
 
 ///////////////////////////////////////////////////////////////////////
-// Low-level jumping to user application (firmware).
+// Low-level jumping to user application (firmware) and panic.
 
-[[noreturn]] void enter_to_user_code(void)
+_Noreturn void enter_to_user_code(void)
 {
-    MCUCR = _BV(IVCE);
-    MCUCR = 0;
+    // Reenable RWW-section again. We need this if we want to jump back
+    // to the application after bootloading.
+    boot_rww_enable_safe();
+
+    // Move interrupt vectors back to application section
+    MCUCR = _BV(IVCE); // Enable interrupt vector change
+    MCUCR = 0; // Move vectors to application section (0x0000)
 
     UCSR0B = 0; // Disable UART
 
